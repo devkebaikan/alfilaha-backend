@@ -32,7 +32,14 @@ const {
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) throw new Error('JWT_SECRET wajib dikonfigurasi di environment.');
 const app = express();
-const allowedOrigins = ['http://localhost:5173', 'http://localhost:5174', 'https://alfilaha.id'];
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://localhost:5174',
+  'https://alfilaha.id',
+  'https://www.alfilaha.id',
+  // Subdomain dinamis via env ALLOWED_ORIGINS (comma-separated)
+  ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean) : []),
+];
 
 app.use(cors({
   origin: function(origin, callback) {
@@ -40,7 +47,8 @@ app.use(cors({
     else callback(new Error('Not allowed by CORS'));
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Origin', 'Accept']
+  allowedHeaders: ['Content-Type', 'Authorization', 'Origin', 'Accept'],
+  credentials: true
 }));
 // Kompresi gzip/brotli untuk respons API (JSON gambar/list). Frontend `dist`
 // disajikan oleh nginx/CDN, jadi middleware ini fokus meringankan payload API.
@@ -438,6 +446,51 @@ app.get('/api/test', async (req, res) => {
     res.json({ status: 'ok', database: 'ready', build: BUILD_ID });
   } catch (error) {
     res.status(503).json({ status: 'error', database: 'unavailable', error: error.message });
+  }
+});
+
+// GET /api/health — cek koneksi DB + migrasi terakhir yang diterapkan.
+// Dipakai oleh deployer untuk verifikasi pasca-restart.
+app.get('/api/health', async (req, res) => {
+  try {
+    // Cek koneksi database
+    await runQuery('SELECT 1 AS ready');
+
+    // Ambil migrasi terakhir dari tabel schema_migrations (kolom "version").
+    let lastMigration = null;
+    try {
+      const [rows] = await db.promise().query(
+        'SELECT version, applied_at FROM schema_migrations ORDER BY applied_at DESC, version DESC LIMIT 1'
+      );
+      if (rows.length) {
+        lastMigration = { version: rows[0].version, applied_at: rows[0].applied_at };
+      }
+    } catch { /* tabel schema_migrations mungkin belum ada */ }
+
+    let legacyVersion = null;
+    try {
+      const [rows] = await db.promise().query(
+        'SELECT version FROM schema_migrations WHERE version = ? LIMIT 1',
+        [REQUIRED_MIGRATION_VERSION]
+      );
+      if (rows.length) legacyVersion = REQUIRED_MIGRATION_VERSION;
+    } catch { /* abaikan */ }
+
+    res.json({
+      status: 'ok',
+      database: 'connected',
+      build: BUILD_ID,
+      lastMigration,
+      legacyVersion,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    res.status(503).json({
+      status: 'error',
+      database: 'unavailable',
+      error: error.message,
+      timestamp: new Date().toISOString(),
+    });
   }
 });
 
@@ -7086,6 +7139,64 @@ function bersihkanFileDonasi(req) {
 }
 
 // GET /api/donasi — publik hanya melihat status aktif
+app.get('/api/inventaris', authenticateAdminToken, async (req, res) => {
+  try {
+    const rows = await runQuery('SELECT * FROM inventaris ORDER BY id DESC');
+    res.json(rows);
+  } catch (error) {
+    console.error('GET /api/inventaris error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/inventaris', authenticateAdminToken, async (req, res) => {
+  try {
+    const { nama_barang, tanggal_pengadaan, lokasi_simpan, kondisi, keterangan } = req.body || {};
+    if (!nama_barang || !tanggal_pengadaan || !lokasi_simpan) {
+      return res.status(400).json({ error: 'Nama barang, tanggal pengadaan, dan lokasi simpan wajib diisi' });
+    }
+    const result = await runQuery(
+      'INSERT INTO inventaris (nama_barang, tanggal_pengadaan, lokasi_simpan, kondisi, keterangan) VALUES (?, ?, ?, ?, ?)',
+      [nama_barang, tanggal_pengadaan, lokasi_simpan, kondisi || 'Baik', keterangan || null]
+    );
+    res.json({ message: 'Barang berhasil ditambahkan', id: result.insertId });
+  } catch (error) {
+    console.error('POST /api/inventaris error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put('/api/inventaris/:id', authenticateAdminToken, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!id) return res.status(400).json({ error: 'ID tidak valid' });
+    const { nama_barang, tanggal_pengadaan, lokasi_simpan, kondisi, keterangan } = req.body || {};
+    if (!nama_barang || !tanggal_pengadaan || !lokasi_simpan) {
+      return res.status(400).json({ error: 'Nama barang, tanggal pengadaan, dan lokasi simpan wajib diisi' });
+    }
+    await runQuery(
+      'UPDATE inventaris SET nama_barang = ?, tanggal_pengadaan = ?, lokasi_simpan = ?, kondisi = ?, keterangan = ? WHERE id = ?',
+      [nama_barang, tanggal_pengadaan, lokasi_simpan, kondisi || 'Baik', keterangan || null, id]
+    );
+    res.json({ message: 'Barang berhasil diperbarui' });
+  } catch (error) {
+    console.error('PUT /api/inventaris/:id error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete('/api/inventaris/:id', authenticateAdminToken, async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!id) return res.status(400).json({ error: 'ID tidak valid' });
+    await runQuery('DELETE FROM inventaris WHERE id = ?', [id]);
+    res.json({ message: 'Barang berhasil dihapus' });
+  } catch (error) {
+    console.error('DELETE /api/inventaris/:id error:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get('/api/donasi', async (req, res) => {
   try {
     const isAdmin =
@@ -7406,7 +7517,7 @@ module.exports = { app, db, startServer, shutdownServer };
 // ── NOTIFIKASI MASUK (ADMIN DASHBOARD) ────────────────────────────────────────
 // Frontend (AlfilahaAdmin) memanggil endpoint ini tiap 15 detik dan membaca key:
 // reservasi, appointment, pendaftar, tugas_selesai. Nama key harus persis sama.
-app.get('/api/notifikasi/masuk', (req, res) => {
+app.get('/api/notifikasi/masuk', authenticateAdminToken, (req, res) => {
   const hitung = (sql) =>
     new Promise((resolve) => {
       db.query(sql, (err, rows) => {
