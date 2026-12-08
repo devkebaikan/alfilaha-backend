@@ -86,7 +86,7 @@ db.connect((err) => {
   const runNext = () => {
     if (i >= steps.length) {
       console.log('\n🎉 Semua tabel siap! Sekarang restart server:');
-      console.log('   node server-update.js\n');
+      console.log('   node server.js\n');
       db.end();
       process.exit(0);
     }

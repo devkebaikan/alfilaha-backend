@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server-update.cjs",
+    "start": "node server.js",
     "db:migrate": "node scripts/db-migrate.cjs",
     "db:admin": "node scripts/ensure-admin-schema.cjs"
   },
