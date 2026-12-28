@@ -211,7 +211,8 @@ migrations/
   ...
   010_jadwal_kelas_kolom_aktivitas.sql
   011_perbaikan_relasi_dan_status.sql
-  012_nama_migrasi_baru.sql   ← file baru
+  012_lengkapi_kolom_tabel_lama.sql
+  013_nama_migrasi_baru.sql   ← file baru
 ```
 
 - Nomor urut mengikuti angka terakhir + 1.

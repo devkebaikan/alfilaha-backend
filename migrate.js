@@ -187,6 +187,9 @@ async function applyMigration(pool, fileName, sql) {
         // Relasi ditolak (mis. ada data yatim). Data tidak diubah dan server
         // tetap boleh start, tapi catat jelas agar bisa dirapikan.
         console.warn(`[migrate] ${fileName}: PERINGATAN foreign key dilewati "${stmt.substring(0, 90)}..." (${err.message})`);
+      } else if (err.code === 'WARN_DATA_TRUNCATED' && /MODIFY COLUMN/i.test(stmt)) {
+        // Ada nilai lama di luar daftar ENUM baru: tipe kolom dibiarkan apa adanya.
+        console.warn(`[migrate] ${fileName}: PERINGATAN ubah tipe kolom dilewati "${stmt.substring(0, 90)}..." (${err.message})`);
       } else if (SAFE_ERROR_CODES.has(err.code)) {
         // Kolom/index sudah ada — lanjut (idempotent)
         console.warn(`[migrate] ${fileName}: skip "${stmt.substring(0, 60)}..." (${err.code})`);
