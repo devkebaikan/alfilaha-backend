@@ -80,6 +80,12 @@ app.use(cors(corsOptions));
 // disajikan oleh nginx/CDN, jadi middleware ini fokus meringankan payload API.
 app.use(compression());
 app.use(express.json());
+// Express 5 membiarkan req.body undefined bila request tanpa body. Samakan jadi
+// objek kosong supaya `const { ... } = req.body` di route tidak melempar error.
+app.use((req, res, next) => {
+  if (req.body === undefined) req.body = {};
+  next();
+});
 
 // ── Cache memori ringan untuk endpoint publik (blogs/galeri/paket) ─────────
 // Mencegah query DB berulang saat pengguna pindah-pindah halaman. TTL pendek
@@ -205,14 +211,13 @@ app.get('/api/health', async (req, res) => {
   }
 });
 
-// ============================================================
-// ============================================================
+
 // LAYANAN DAN USAHA - HELPERS & FUNCTIONS
-// ============================================================
+
 
 function validateAndFormatWA(wa) {
   if (!wa) return null;
-  let cleaned = wa.replace(/\D/g, '');
+  let cleaned = String(wa).replace(/\D/g, '');
   if (cleaned.startsWith('0')) cleaned = '62' + cleaned.slice(1);
   if (cleaned.length < 9 || cleaned.length > 15) return null;
   return cleaned;
@@ -329,13 +334,21 @@ app.post("/api/pendaftaran", async (req, res, next) => {
 
 // LOGIN SANTRI
 app.post("/api/pendaftaran/login", (req, res) => {
-  const { username, password } = req.body;
+  const username = String(req.body?.username || '').trim();
+  const password = String(req.body?.password || '');
+  if (!username || !password) return res.status(400).json({ message: 'Username dan password wajib diisi.' });
   db.query("SELECT * FROM pendaftar_santri WHERE username = ?", [username], async (err, results) => {
     if (err) return res.status(500).json({ message: "Terjadi kesalahan server saat login." });
     if (results.length === 0) return res.status(401).json({ message: "Username tidak ditemukan!" });
     
     const user = results[0];
-    const isMatch = await bcrypt.compare(password, user.password);
+    let isMatch = false;
+    try {
+      isMatch = await bcrypt.compare(password, user.password);
+    } catch (error) {
+      console.error('[Login santri]', error.message);
+      return res.status(500).json({ message: "Terjadi kesalahan server saat login." });
+    }
     if (!isMatch) return res.status(401).json({ message: "Password salah!" });
     
     const token = jwt.sign({ id: user.id, username: user.username, kind: 'santri' }, JWT_SECRET, { expiresIn: '30d' });
@@ -485,6 +498,16 @@ const authenticateAdminToken = (req, res, next) => {
 };
 
 const authenticateIdentity = authenticateSantriToken;
+
+// authenticateSantriToken juga meloloskan akun internal & admin, yang id-nya
+// berasal dari tabel lain. Route yang memakai req.user.id sebagai santri_id wajib
+// memakai middleware ini agar id yang kebetulan sama tidak membuka data santri lain.
+// `kosong` diisi → akun non-santri menerima nilai itu; tidak diisi → 403.
+const khususSantri = (kosong) => (req, res, next) => {
+  if (req.user.userType === 'santri') return next();
+  if (kosong !== undefined) return res.json(kosong);
+  return res.status(403).json({ message: 'Endpoint ini khusus akun santri.' });
+};
 
 // GET identitas akun yang sedang login (santri maupun admin)
 app.get('/api/me', authenticateIdentity, (req, res) => {
@@ -674,8 +697,8 @@ app.put('/api/galeri/:id', authenticateAdminToken, upload.single('image'), (req,
 
     if (newImage) {
       db.query(
-        'UPDATE galeri SET title = ?, category = ?, image_url = ? WHERE id = ?',
-        [String(title).trim(), category, newImage, req.params.id],
+        `UPDATE galeri SET title = ?, category = ?, image_url = ?${hasDescription ? ', description = ?' : ''} WHERE id = ?`,
+        [String(title).trim(), category, newImage, ...(hasDescription ? [description || null] : []), req.params.id],
         (err) => finish(err, newImage),
       );
     } else if (hasDescription) {
@@ -713,22 +736,27 @@ app.delete('/api/galeri/:id', authenticateAdminToken, (req, res) => {
 // RESERVASI
 app.get('/api/reservasi', authenticateAdminToken, (req, res) => {
   db.query("SELECT * FROM reservasi ORDER BY id DESC", (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
 app.post('/api/reservasi', (req, res) => {
   const { nama, whatsapp, email, instansi, tanggal, jumlah, pesan } = req.body;
-  db.query("INSERT INTO reservasi (nama, whatsapp, email, instansi, tanggal, jumlah, pesan) VALUES (?, ?, ?, ?, ?, ?, ?)", [nama, whatsapp, email, instansi, tanggal, jumlah, pesan], () => {
+  if (!nama || !whatsapp || !tanggal) return res.status(400).json({ error: 'Nama, WhatsApp, dan tanggal wajib diisi' });
+  db.query("INSERT INTO reservasi (nama, whatsapp, email, instansi, tanggal, jumlah, pesan) VALUES (?, ?, ?, ?, ?, ?, ?)", [nama, whatsapp, email, instansi, tanggal, jumlah, pesan], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Berhasil" });
   });
 });
 app.put('/api/reservasi/:id/status', authenticateAdminToken, (req, res) => {
-  db.query("UPDATE reservasi SET status = ? WHERE id = ?", [req.body.status, req.params.id], () => {
+  db.query("UPDATE reservasi SET status = ? WHERE id = ?", [req.body.status, req.params.id], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Berhasil" });
   });
 });
 app.delete('/api/reservasi/:id', authenticateAdminToken, (req, res) => {
-  db.query("DELETE FROM reservasi WHERE id = ?", [req.params.id], () => {
+  db.query("DELETE FROM reservasi WHERE id = ?", [req.params.id], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Berhasil" });
   });
 });
@@ -804,6 +832,7 @@ app.delete('/api/paket/:id', authenticateAdminToken, (req, res) => {
 // EVENTS
 app.get('/api/events', (req, res) => {
   db.query("SELECT * FROM events ORDER BY id DESC", (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
@@ -938,6 +967,7 @@ app.delete('/api/blogs/:id', authenticateAdminToken, (req, res) => {
 // LAYANAN
 app.get('/api/layanan', (req, res) => {
   db.query("SELECT * FROM layanan ORDER BY id DESC", (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
@@ -1006,22 +1036,27 @@ app.delete('/api/layanan/:id', authenticateAdminToken, (req, res) => {
 // APPOINTMENTS
 app.get('/api/appointments', authenticateAdminToken, (req, res) => {
   db.query("SELECT * FROM appointments ORDER BY id DESC", (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
 app.post('/api/appointments', (req, res) => {
   const { name, number, email, address, message } = req.body;
-  db.query("INSERT INTO appointments (name, number, email, address, message) VALUES (?, ?, ?, ?, ?)", [name, number, email, address, message], () => {
+  if (!name || !email) return res.status(400).json({ error: 'Nama dan email wajib diisi' });
+  db.query("INSERT INTO appointments (name, number, email, address, message) VALUES (?, ?, ?, ?, ?)", [name, number, email, address, message], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Berhasil" });
   });
 });
 app.put('/api/appointments/:id/status', authenticateAdminToken, (req, res) => {
-  db.query("UPDATE appointments SET status = ? WHERE id = ?", [req.body.status, req.params.id], () => {
+  db.query("UPDATE appointments SET status = ? WHERE id = ?", [req.body.status, req.params.id], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Berhasil" });
   });
 });
 app.delete('/api/appointments/:id', authenticateAdminToken, (req, res) => {
-  db.query("DELETE FROM appointments WHERE id = ?", [req.params.id], () => {
+  db.query("DELETE FROM appointments WHERE id = ?", [req.params.id], (err) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Berhasil" });
   });
 });
@@ -1592,7 +1627,7 @@ app.get('/api/ternak/:jenis/riwayat', (req, res) => {
 // POST /api/ternak/:jenis/aksi — konfirmasi perawatan ternak.
 // Aksi "butuh_input_angka" (misal Konfirmasi Ayam Mati) otomatis
 // mengurangi `total` & menambah `total_mati` pada tabel `ternak`.
-app.post('/api/ternak/:jenis/aksi', uploadFoto.single('foto'), authenticateSantriToken, (req, res) => {
+app.post('/api/ternak/:jenis/aksi', authenticateSantriToken, uploadFoto.single('foto'), (req, res) => {
   const perawat = {
     id: req.user.userType === 'santri' ? req.user.id : null,
     nama: req.user.nama || req.user.nama_lengkap || req.user.username || 'Petugas',
@@ -1948,7 +1983,7 @@ app.post('/api/admin/ternak', authenticateAdminToken, uploadFoto.single('foto'),
             return db.query(
               'SELECT id, nama FROM jenis_ternak WHERE LOWER(nama) = LOWER(?) LIMIT 1',
               [nama],
-              (e2, r2) => (e2 ? cb(e2) : cb(r2 && r2[0]))
+              (e2, r2) => (e2 ? cb(e2) : cb(null, r2 && r2[0]))
             );
           }
           return cb(errIns);
@@ -2495,8 +2530,9 @@ app.delete('/api/admin/ternak/:id/aksi/:aksiId', authenticateAdminToken, (req, r
     return res.status(400).json({ error: 'ID tidak valid.' });
   }
   db.query(
-    `SELECT COUNT(*) AS n FROM log_perawatan_ternak WHERE ternak_id = ? AND master_aksi_id = ?`,
-    [id, aksiId],
+    // Aksi dipakai bersama semua ternak sejenis, jadi hitung riwayat semuanya.
+    `SELECT COUNT(*) AS n FROM log_perawatan_ternak WHERE master_aksi_id = ?`,
+    [aksiId],
     (errL, lRows) => {
       if (errL) return res.status(500).json({ error: errL.message });
       const n = Number(lRows?.[0]?.n || 0);
@@ -3536,10 +3572,12 @@ app.get('/api/tanaman/:id/riwayat', (req, res) => {
   `;
 
   if (!paginasi) {
-    return db.query(selectSql, params, (err, results) => {
+    // Jangan `return db.query(...)`: Express 5 mengira objek Query adalah Promise.
+    db.query(selectSql, params, (err, results) => {
       if (err) return res.status(500).json({ error: err.message });
       res.json(results);
     });
+    return;
   }
 
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
@@ -3618,8 +3656,8 @@ app.get('/api/log_perawatan', authenticateAdminToken, (req, res) => {
 });
 app.post('/api/log_perawatan', authenticateSantriToken, (req, res) => {
   const { tanaman_id, jenis_tindakan } = req.body;
-  const santri_id = req.user.id;
-  db.query("INSERT INTO log_perawatan (tanaman_id, santri_id, jenis_tindakan) VALUES (?, ?, ?)", [tanaman_id, santri_id, jenis_tindakan], (err) => {
+  const isSantri = req.user.userType === 'santri';
+  db.query("INSERT INTO log_perawatan (tanaman_id, santri_id, jenis_tindakan, nama_perawat, role_perawat) VALUES (?, ?, ?, ?, ?)", [tanaman_id, isSantri ? req.user.id : null, jenis_tindakan, req.user.nama || req.user.username, isSantri ? 'Santri' : (req.user.role || 'Petugas')], (err) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json({ message: "Perawatan berhasil dicatat" });
   });
@@ -4108,10 +4146,10 @@ app.get('/api/pendidikan/santri', authenticateAdminToken, async (req, res, next)
 
 app.post('/api/admin/users', authenticateAdminToken, async (req, res, next) => {
   try {
-    const { nama_lengkap, username, password, email, no_hp } = req.body || {};
+    const { nama_lengkap, username, password } = req.body || {};
     const peran = Array.isArray(req.body?.peran) ? req.body.peran : (req.body?.peran ? [req.body.peran] : []);
     if (!nama_lengkap || !username || !password) return res.status(400).json({ error: 'Nama, username, password wajib diisi' });
-    const hashed = await bcrypt.hash(password, 10);
+    const hashed = await bcrypt.hash(String(password), 10);
     const resIns = await runQuery('INSERT INTO users (nama_lengkap, username, password, role, status) VALUES (?, ?, ?, ?, "approved")', [nama_lengkap, username, hashed, peran[0] || 'petugas']);
     const userId = resIns.insertId;
     const allowed = ['guru','santri','petugas'];
@@ -4299,7 +4337,7 @@ app.post('/api/pendidikan/jadwal', authenticateAdminToken, async (req, res, next
 //      jadwal Pendidikan dianggap sebagai kelas (match nama, case-insensitive).
 // Ini menghindari keharusan penempatan manual: begitu admin mengirim jadwal
 // Pendidikan ke santri, tombol "Ikuti Kelas" otomatis muncul.
-app.get('/api/santri/kelas-saya', authenticateSantriToken, async (req, res, next) => {
+app.get('/api/santri/kelas-saya', authenticateSantriToken, khususSantri(null), async (req, res, next) => {
   try {
     const rows = await runQuery(
       `SELECT ps.id AS penempatan_id, ps.tahun_ajaran, k.id, k.nama, k.tahun_ajaran AS tahun_ajaran_kelas,
@@ -4334,7 +4372,7 @@ app.get('/api/santri/kelas-saya', authenticateSantriToken, async (req, res, next
 });
 
 // Jadwal pelajaran kelas milik santri (semua hari)
-app.get('/api/santri/kelas-saya/jadwal', authenticateSantriToken, async (req, res, next) => {
+app.get('/api/santri/kelas-saya/jadwal', authenticateSantriToken, khususSantri([]), async (req, res, next) => {
   try {
     const rows = await runQuery(
       `SELECT jp.id, jp.kelas_id, jp.tahun_ajaran, jp.hari, jp.jam_mulai, jp.jam_selesai, jp.mapel,
@@ -4362,7 +4400,7 @@ app.get('/api/santri/kelas-saya/jadwal', authenticateSantriToken, async (req, re
 });
 
 // Absensi santri untuk sebuah kelas pada hari ini (1x sehari per kelas)
-app.get('/api/santri/absensi/hari-ini/:kelas_id', authenticateSantriToken, async (req, res, next) => {
+app.get('/api/santri/absensi/hari-ini/:kelas_id', authenticateSantriToken, khususSantri(null), async (req, res, next) => {
   try {
     const kelasId = parsePositiveId(req.params.kelas_id);
     if (!kelasId) return res.status(400).json({ error: 'ID kelas tidak valid' });
@@ -4377,7 +4415,7 @@ app.get('/api/santri/absensi/hari-ini/:kelas_id', authenticateSantriToken, async
 });
 
 // Riwayat absensi santri (semua kelas)
-app.get('/api/santri/absensi/riwayat', authenticateSantriToken, async (req, res, next) => {
+app.get('/api/santri/absensi/riwayat', authenticateSantriToken, khususSantri([]), async (req, res, next) => {
   try {
     const rows = await runQuery(
       `SELECT a.id, a.kelas_id, a.tanggal, a.status, a.jawaban_sampai_selesai, a.foto, a.deskripsi,
@@ -4396,7 +4434,7 @@ app.get('/api/santri/absensi/riwayat', authenticateSantriToken, async (req, res,
 });
 
 // Catat absensi (hadir/izin). Hanya 1x per hari per kelas (INSERT IGNORE + unique).
-app.post('/api/santri/absensi', authenticateSantriToken, uploadFoto.single('foto'), async (req, res, next) => {
+app.post('/api/santri/absensi', authenticateSantriToken, khususSantri(), uploadFoto.single('foto'), async (req, res, next) => {
   try {
     const kelasId = parsePositiveId(req.body?.kelas_id);
     const status = String(req.body?.status || '').trim();
@@ -4507,7 +4545,7 @@ app.delete('/api/admin/penempatan-santri/:id', authenticateAdminToken, async (re
 
 
 // ABSENSI SANTRI
-app.get('/api/pendidikan/absensi/cek/:kelas_id/:tanggal', authenticateSantriToken, async (req, res, next) => {
+app.get('/api/pendidikan/absensi/cek/:kelas_id/:tanggal', authenticateSantriToken, khususSantri(null), async (req, res, next) => {
   try {
     const kelasId = parsePositiveId(req.params.kelas_id);
     const tgl = String(req.params.tanggal || '').trim();
@@ -4519,7 +4557,7 @@ app.get('/api/pendidikan/absensi/cek/:kelas_id/:tanggal', authenticateSantriToke
   }
 });
 
-app.post('/api/pendidikan/absensi', authenticateSantriToken, uploadFoto.single('foto'), async (req, res, next) => {
+app.post('/api/pendidikan/absensi', authenticateSantriToken, khususSantri(), uploadFoto.single('foto'), async (req, res, next) => {
   try {
     const { kelas_id, tanggal, status, jawaban_sampai_selesai, deskripsi } = req.body || {};
     const kelasId = parsePositiveId(kelas_id);
@@ -4538,10 +4576,10 @@ app.get('/api/pendidikan/absensi/kelas/:kelas_id', authenticateAdminToken, async
     const kelasId = parsePositiveId(req.params.kelas_id);
     if (!kelasId) return res.status(400).json({ error: 'ID tidak valid' });
     const rows = await runQuery(
-      `SELECT a.id, a.santri_id, a.tanggal, a.status, a.jawaban_sampai_selesai, a.foto, a.deskripsi, a.waktu_server, u.nama_lengkap
+      `SELECT a.id, a.santri_id, a.tanggal, a.status, a.jawaban_sampai_selesai, a.foto, a.deskripsi, a.waktu_server, s.nama AS nama_lengkap
          FROM absensi_santri a
-         JOIN users u ON u.id = a.santri_id
-        WHERE a.kelas_id = ? ORDER BY a.tanggal DESC, u.nama_lengkap`,
+         JOIN pendaftar_santri s ON s.id = a.santri_id
+        WHERE a.kelas_id = ? ORDER BY a.tanggal DESC, s.nama`,
       [kelasId]
     );
     res.json(rows);
@@ -4900,7 +4938,7 @@ function stopCron() {
   cronHandles.clear();
 }
 
-if (process.env.ENABLE_TICKET_CRON === '1') scheduleCron();
+if (['1', 'true'].includes(String(process.env.ENABLE_TICKET_CRON || '').trim().toLowerCase())) scheduleCron();
 
 // ── ACTIVITY SCHEDULES (MASTER) ──────────────────────────────────────────────
 
@@ -5516,7 +5554,7 @@ app.post('/api/jadwal', authenticateAdminToken, (req, res) => {
 
       const simpanJadwal = (tanamanFinal, ternakFinal, kelasFinal) => {
         const penanggungJawabString = santriIdArray.length > 0 ? santriIdArray[0] : null;
-        const interval = pola_perulangan === 'sekali' ? 1 : parseInt(interval_hari) || 7;
+        const interval = pola_perulangan === 'sekali' ? 1 : Math.max(1, parseInt(interval_hari, 10) || 7);
         const kategoriIdFinal = normalisasiIdInt(kategori_id);
 
         ambilSubKategori(sub_kategori_id, kategoriIdFinal, (errSub, subKat) => {
@@ -5612,7 +5650,7 @@ app.put('/api/jadwal/:id', authenticateAdminToken, (req, res) => {
   const ternakData = normalisasiTernakTerpilih(req.body);
   const kelasData = normalisasiKelasTerpilih(req.body);
   const penanggungJawabString = santriIdArray.length > 0 ? santriIdArray[0] : null;
-  const interval = pola_perulangan === 'sekali' ? 1 : parseInt(interval_hari) || 7;
+  const interval = pola_perulangan === 'sekali' ? 1 : Math.max(1, parseInt(interval_hari, 10) || 7);
 
   verifikasiSantriDiterima(santriIdArray, (invalid, err) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -5702,9 +5740,13 @@ app.put('/api/jadwal/:id', authenticateAdminToken, (req, res) => {
 
 // DELETE jadwal (cascade ke activity_tasks)
 app.delete('/api/jadwal/:id', authenticateAdminToken, (req, res) => {
-  db.query('DELETE FROM activity_schedules WHERE id=?', [req.params.id], (err) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ message: 'Jadwal dihapus' });
+  // Hapus tiket secara eksplisit: foreign key CASCADE belum tentu ada di semua database.
+  db.query('DELETE FROM activity_tasks WHERE schedule_id=?', [req.params.id], (errTiket) => {
+    if (errTiket) return res.status(500).json({ error: errTiket.message });
+    db.query('DELETE FROM activity_schedules WHERE id=?', [req.params.id], (err) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json({ message: 'Jadwal dihapus' });
+    });
   });
 });
 
@@ -5739,7 +5781,7 @@ app.get('/api/tugas', authenticateAdminToken, (req, res) => {
 // langsung terlihat—even kalau tanggalnya masih di masa depan.
 // Ticket yang sudah 'selesai'/'dilewati' TIDAK dikembalikan: setelah santri
 // menyelesaikannya, tugas itu pindah ke "Riwayat Tugas" (endpoint /api/tugas/saya)
-app.get('/api/tugas/hari-ini', authenticateSantriToken, (req, res) => {
+app.get('/api/tugas/hari-ini', authenticateSantriToken, khususSantri([]), (req, res) => {
   const santriId = req.user.id;
   const cols = `
     SELECT t.*, s.nama_aktivitas, s.kategori, s.deskripsi, s.jam_mulai, s.jam_selesai, ${jumlahRekanSubquery()} AS jumlah_rekan, ${tanamanInfoSubquery()} AS tanaman_info, ${ternakInfoSubquery()} AS ternak_info
@@ -5759,7 +5801,7 @@ app.get('/api/tugas/hari-ini', authenticateSantriToken, (req, res) => {
 });
 
 // GET semua tugas milik santri yang login (riwayat lengkap)
-app.get('/api/tugas/saya', authenticateSantriToken, (req, res) => {
+app.get('/api/tugas/saya', authenticateSantriToken, khususSantri([]), (req, res) => {
   const santriId = req.user.id;
   const q = `
     SELECT t.*, s.nama_aktivitas, s.kategori, s.deskripsi, s.jam_mulai, s.jam_selesai, s.pola_perulangan, ${jumlahRekanSubquery()} AS jumlah_rekan, ${tanamanInfoSubquery()} AS tanaman_info, ${ternakInfoSubquery()} AS ternak_info
@@ -5775,7 +5817,7 @@ app.get('/api/tugas/saya', authenticateSantriToken, (req, res) => {
 });
 
 // GET tugas mendatang milik santri yang login (belum lewat, status pending)
-app.get('/api/tugas/mendatang', authenticateSantriToken, (req, res) => {
+app.get('/api/tugas/mendatang', authenticateSantriToken, khususSantri([]), (req, res) => {
   const santriId = req.user.id;
   const todayStr = toDateStr(new Date());
   const q = `
@@ -5794,7 +5836,7 @@ app.get('/api/tugas/mendatang', authenticateSantriToken, (req, res) => {
 
 // GET detail satu tiket tugas milik santri yang login.
 // Dipakai halaman tanaman/ternak untuk mode "Kerjakan" (?tugas=<id>).
-app.get('/api/tugas/:id', authenticateSantriToken, (req, res) => {
+app.get('/api/tugas/:id', authenticateSantriToken, khususSantri(), (req, res) => {
   const santriId = req.user.id;
   const taskId = parseInt(req.params.id, 10);
   if (!Number.isFinite(taskId)) {
@@ -5817,7 +5859,7 @@ app.get('/api/tugas/:id', authenticateSantriToken, (req, res) => {
 });
 
 // GET status santri lain dalam tugas yang sama (monitoring feature)
-app.get('/api/tugas/:id/rekan', authenticateSantriToken, (req, res) => {
+app.get('/api/tugas/:id/rekan', authenticateSantriToken, khususSantri(), (req, res) => {
   const santriId = req.user.id;
   const taskId = req.params.id;
   
@@ -5895,176 +5937,173 @@ const handleTugasSelesaiSantri = (req, res) => {
 
     const scheduleId = rows[0].schedule_id;
 
-    db.query(
-      `UPDATE activity_tasks SET status='selesai', catatan=?, foto_bukti=?, diselesaikan_at=NOW() WHERE id=?`,
-      [catatan || null, fotoBukti, req.params.id],
-      (err) => {
-        if (err) return res.status(500).json({ error: err.message });
+    // Validasi nominal untuk aksi yang butuh angka (mis. ayam mati).
+    const siapkanNilaiTernak = (cb) => {
+      if (!ternakIdValid || !masterAksiIdValid) return cb(null, 0);
+      db.query(
+        `SELECT m.butuh_input_angka, m.label_input, t.total
+           FROM master_aksi_ternak m
+           JOIN ternak t ON t.id = ? AND t.jenis_ternak_id = m.jenis_ternak_id
+          WHERE m.id = ? AND m.aktif = 1`,
+        [ternakIdValid, masterAksiIdValid],
+        (errV, vRows) => {
+          if (errV) return cb(errV);
+          if (!vRows || !vRows.length || !vRows[0].butuh_input_angka) return cb(null, 0);
+          const angka = nilaiAngkaFallback;
+          if (!(angka > 0)) {
+            return cb(new Error(vRows[0].label_input || 'Jumlah wajib diisi dengan angka positif.'));
+          }
+          if (angka > (Number(vRows[0].total) || 0)) {
+            return cb(new Error(`Jumlah melebihi total ternak saat ini (${vRows[0].total}).`));
+          }
+          cb(null, angka);
+        }
+      );
+    };
 
-        // Auto-catat riwayat perawatan tanaman & ternak (SATU sumber):
-        // - jadwal Pertanian/Perkebunan → log_perawatan (per aksi siram/pupuk/panen)
-        // - jadwal Peternakan → log_perawatan_ternak (per aksi dari master_aksi_ternak)
-        const namaPerawat = req.user.nama || req.user.username || 'Santri';
+    // Validasi nominal SEBELUM tiket ditandai selesai, supaya input yang salah
+    // masih bisa diperbaiki santri.
+    siapkanNilaiTernak((errV, nilaiDipakai) => {
+      if (errV) {
+        removeUpload(fotoBukti);
+        return res.status(400).json({ error: errV.message });
+      }
+      db.query(
+        `UPDATE activity_tasks SET status='selesai', catatan=?, foto_bukti=?, diselesaikan_at=NOW() WHERE id=? AND status<>'selesai'`,
+        [catatan || null, fotoBukti, req.params.id],
+        (err, hasilUpdate) => {
+          if (err) return res.status(500).json({ error: err.message });
+          if (!hasilUpdate.affectedRows) return res.status(400).json({ message: 'Tugas sudah ditandai selesai' });
 
-        const catatTanaman = (cbDone) => {
-          db.query(
-            `SELECT at.tanaman_id, at.aksi
-               FROM aktivitas_tanaman at
-              WHERE at.aktivitas_id = ? AND at.aksi IS NOT NULL`,
-            [scheduleId],
-            (errPlants, plantRows) => {
-              if (errPlants) return cbDone(errPlants);
+          // Auto-catat riwayat perawatan tanaman & ternak (SATU sumber):
+          // - jadwal Pertanian/Perkebunan → log_perawatan (per aksi siram/pupuk/panen)
+          // - jadwal Peternakan → log_perawatan_ternak (per aksi dari master_aksi_ternak)
+          const namaPerawat = req.user.nama || req.user.username || 'Santri';
 
-              // Target tanaman digabung dengan fallback dari halaman detail,
-              // lalu di-de-duplicate per tanaman agar tidak dobel.
-              const targets = new Map();
-              (plantRows || []).forEach((pr) => {
-                targets.set(pr.tanaman_id, pr.aksi);
-              });
-              if (tanamanIdValid && !targets.has(tanamanIdValid)) {
-                targets.set(
-                  tanamanIdValid,
-                  aksiFallback && aksiFallback.length <= 100 ? aksiFallback : 'siram'
-                );
-              }
+          const catatTanaman = (cbDone) => {
+            db.query(
+              `SELECT at.tanaman_id, at.aksi
+                 FROM aktivitas_tanaman at
+                WHERE at.aktivitas_id = ? AND at.aksi IS NOT NULL`,
+              [scheduleId],
+              (errPlants, plantRows) => {
+                if (errPlants) return cbDone(errPlants);
 
-              const list = [...targets.entries()].map(([tanaman_id, aksi]) => ({ tanaman_id, aksi }));
-              let inserted = 0;
-              if (!list.length) return cbDone(null, 0);
-              list.forEach((pr) => {
-                db.query(
-                  `INSERT INTO log_perawatan
-                     (tanaman_id, jadwal_id, santri_id, jenis_tindakan, laporan_singkat, gambar, nama_perawat, role_perawat, waktu_tindakan)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'Santri', NOW())`,
-                  [pr.tanaman_id, scheduleId, santriId, pr.aksi, catatan || null, fotoBukti, namaPerawat],
-                  (errLog) => {
-                    if (errLog) console.error('[selesai] Gagal catat riwayat tanaman:', errLog.message);
-                    inserted++;
-                    if (inserted === list.length) cbDone(null, list.length);
-                  }
-                );
-              });
-            }
-          );
-        };
-
-        // Validasi nominal untuk aksi yang butuh angka (mis. ayam mati).
-        const siapkanNilaiTernak = (cb) => {
-          if (!ternakIdValid || !masterAksiIdValid) return cb(null, 0);
-          db.query(
-            `SELECT m.butuh_input_angka, m.label_input, t.total
-               FROM master_aksi_ternak m
-               JOIN ternak t ON t.id = ? AND t.jenis_ternak_id = m.jenis_ternak_id
-              WHERE m.id = ? AND m.aktif = 1`,
-            [ternakIdValid, masterAksiIdValid],
-            (errV, vRows) => {
-              if (errV) return cb(errV);
-              if (!vRows || !vRows.length || !vRows[0].butuh_input_angka) return cb(null, 0);
-              const angka = nilaiAngkaFallback;
-              if (!(angka > 0)) {
-                return cb(new Error(vRows[0].label_input || 'Jumlah wajib diisi dengan angka positif.'));
-              }
-              if (angka > (Number(vRows[0].total) || 0)) {
-                return cb(new Error(`Jumlah melebihi total ternak saat ini (${vRows[0].total}).`));
-              }
-              cb(null, angka);
-            }
-          );
-        };
-
-        const catatTernak = (nilaiAngka, cbDone) => {
-          db.query(
-            `SELECT atr.ternak_id, atr.master_aksi_id
-               FROM aktivitas_ternak atr
-              WHERE atr.aktivitas_id = ? AND atr.master_aksi_id IS NOT NULL`,
-            [scheduleId],
-            (errTernaks, ternakRows) => {
-              if (errTernaks) return cbDone(errTernaks);
-
-              const targets = new Map();
-              (ternakRows || []).forEach((tr) => {
-                targets.set(Number(tr.master_aksi_id), {
-                  ternak_id: tr.ternak_id,
-                  master_aksi_id: tr.master_aksi_id,
-                });
-              });
-              if (ternakIdValid && masterAksiIdValid && !targets.has(masterAksiIdValid)) {
-                targets.set(masterAksiIdValid, {
-                  ternak_id: ternakIdValid,
-                  master_aksi_id: masterAksiIdValid,
-                });
-              }
-
-              let list = [...targets.values()];
-              if (!list.length) return cbDone(null, 0);
-
-              // Aksi butuh nominal (mis. "Konfirmasi Ayam Mati") hanya dicatat
-              // bila santri benar-benar mengisi nominalnya — agar menyelesaikan
-              // tugas rutin tidak ikut mencatat "ayam mati" tanpa jumlah.
-              const idsButuhAngka = list.map((tr) => Number(tr.master_aksi_id));
-              db.query(
-                `SELECT id, butuh_input_angka FROM master_aksi_ternak WHERE id IN (?)`,
-                [idsButuhAngka],
-                (errM, mRows) => {
-                  if (errM) return cbDone(errM);
-                  const butuhAngka = new Map(
-                    (mRows || []).map((m) => [Number(m.id), !!m.butuh_input_angka])
-                  );
-                  list = list.filter((tr) => {
-                    if (!butuhAngka.get(Number(tr.master_aksi_id))) return true;
-                    return Number(tr.master_aksi_id) === masterAksiIdValid && nilaiAngka > 0;
-                  });
-                  if (!list.length) return cbDone(null, 0);
-
-                  let inserted = 0;
-                  let ternakUpdateId = null;
-                  let nilaiTersimpan = 0;
-
-                  list.forEach((tr) => {
-                    const isTargetAngka =
-                      Number(tr.master_aksi_id) === masterAksiIdValid && nilaiAngka > 0;
-                    const nilaiLog = isTargetAngka ? nilaiAngka : null;
-                    if (isTargetAngka) {
-                      ternakUpdateId = tr.ternak_id;
-                      nilaiTersimpan = nilaiLog;
-                    }
-                    db.query(
-                      `INSERT INTO log_perawatan_ternak
-                         (ternak_id, master_aksi_id, jadwal_id, aktivitas_id, catatan, foto, nilai_angka, diinput_oleh, nama_perawat, role_perawat)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Santri')`,
-                      [tr.ternak_id, tr.master_aksi_id, scheduleId, scheduleId, catatan || null, fotoBukti, nilaiLog, santriId, namaPerawat],
-                      (errLog) => {
-                        if (errLog) console.error('[selesai] Gagal catat riwayat ternak:', errLog.message);
-                        inserted++;
-                        if (inserted !== list.length) return;
-
-                        if (nilaiTersimpan > 0 && ternakUpdateId) {
-                          db.query(
-                            `UPDATE ternak SET total = GREATEST(0, total - ?), total_mati = IFNULL(total_mati, 0) + ? WHERE id = ?`,
-                            [nilaiTersimpan, nilaiTersimpan, ternakUpdateId],
-                            (errUpd) => {
-                              if (errUpd) console.error('[selesai] Gagal update total ternak:', errUpd.message);
-                              cbDone(null, list.length, nilaiTersimpan);
-                            }
-                          );
-                        } else {
-                          cbDone(null, list.length, 0);
-                        }
-                      }
-                    );
+                // Target tanaman digabung dengan fallback dari halaman detail,
+                // yang hanya dipakai bila tanaman itu belum ada di jadwal. Satu
+                // tanaman bisa punya beberapa aksi; semuanya dicatat.
+                const list = (plantRows || []).map((pr) => ({ tanaman_id: pr.tanaman_id, aksi: pr.aksi }));
+                if (tanamanIdValid && !list.some((pr) => Number(pr.tanaman_id) === tanamanIdValid)) {
+                  list.push({
+                    tanaman_id: tanamanIdValid,
+                    aksi: aksiFallback && aksiFallback.length <= 100 ? aksiFallback : 'siram',
                   });
                 }
-              );
-            }
-          );
-        };
+                let inserted = 0;
+                if (!list.length) return cbDone(null, 0);
+                list.forEach((pr) => {
+                  db.query(
+                    `INSERT INTO log_perawatan
+                       (tanaman_id, jadwal_id, santri_id, jenis_tindakan, laporan_singkat, gambar, nama_perawat, role_perawat, waktu_tindakan)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'Santri', NOW())`,
+                    [pr.tanaman_id, scheduleId, santriId, pr.aksi, catatan || null, fotoBukti, namaPerawat],
+                    (errLog) => {
+                      if (errLog) console.error('[selesai] Gagal catat riwayat tanaman:', errLog.message);
+                      inserted++;
+                      if (inserted === list.length) cbDone(null, list.length);
+                    }
+                  );
+                });
+              }
+            );
+          };
 
-        let catatTanamanCount = 0, catatTernakCount = 0, catatNilaiCount = 0;
-        catatTanaman((errP, nP) => {
-          if (errP) return res.status(500).json({ error: errP.message });
-          catatTanamanCount = nP;
-          siapkanNilaiTernak((errV, nilaiDipakai) => {
-            if (errV) return res.status(400).json({ error: errV.message });
+          const catatTernak = (nilaiAngka, cbDone) => {
+            db.query(
+              `SELECT atr.ternak_id, atr.master_aksi_id
+                 FROM aktivitas_ternak atr
+                WHERE atr.aktivitas_id = ? AND atr.master_aksi_id IS NOT NULL`,
+              [scheduleId],
+              (errTernaks, ternakRows) => {
+                if (errTernaks) return cbDone(errTernaks);
+
+                // Aksi dari halaman detail ternak = pasangan (ternak, aksi). Beberapa
+                // ternak sejenis bisa berbagi aksi yang sama, jadi cocokkan keduanya.
+                const dariHalamanDetail = (tr) =>
+                  Number(tr.ternak_id) === ternakIdValid && Number(tr.master_aksi_id) === masterAksiIdValid;
+                let list = (ternakRows || []).map((tr) => ({
+                  ternak_id: tr.ternak_id,
+                  master_aksi_id: tr.master_aksi_id,
+                }));
+                if (ternakIdValid && masterAksiIdValid && !list.some(dariHalamanDetail)) {
+                  list.push({ ternak_id: ternakIdValid, master_aksi_id: masterAksiIdValid });
+                }
+                if (!list.length) return cbDone(null, 0);
+
+                // Aksi butuh nominal (mis. "Konfirmasi Ayam Mati") hanya dicatat
+                // bila santri benar-benar mengisi nominalnya — agar menyelesaikan
+                // tugas rutin tidak ikut mencatat "ayam mati" tanpa jumlah.
+                const idsButuhAngka = list.map((tr) => Number(tr.master_aksi_id));
+                db.query(
+                  `SELECT id, butuh_input_angka FROM master_aksi_ternak WHERE id IN (?)`,
+                  [idsButuhAngka],
+                  (errM, mRows) => {
+                    if (errM) return cbDone(errM);
+                    const butuhAngka = new Map(
+                      (mRows || []).map((m) => [Number(m.id), !!m.butuh_input_angka])
+                    );
+                    list = list.filter((tr) => {
+                      if (!butuhAngka.get(Number(tr.master_aksi_id))) return true;
+                      return dariHalamanDetail(tr) && nilaiAngka > 0;
+                    });
+                    if (!list.length) return cbDone(null, 0);
+
+                    let inserted = 0;
+                    let ternakUpdateId = null;
+                    let nilaiTersimpan = 0;
+
+                    list.forEach((tr) => {
+                      const isTargetAngka = dariHalamanDetail(tr) && nilaiAngka > 0;
+                      const nilaiLog = isTargetAngka ? nilaiAngka : null;
+                      if (isTargetAngka) {
+                        ternakUpdateId = tr.ternak_id;
+                        nilaiTersimpan = nilaiLog;
+                      }
+                      db.query(
+                        `INSERT INTO log_perawatan_ternak
+                           (ternak_id, master_aksi_id, jadwal_id, aktivitas_id, catatan, foto, nilai_angka, diinput_oleh, nama_perawat, role_perawat)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Santri')`,
+                        [tr.ternak_id, tr.master_aksi_id, scheduleId, scheduleId, catatan || null, fotoBukti, nilaiLog, santriId, namaPerawat],
+                        (errLog) => {
+                          if (errLog) console.error('[selesai] Gagal catat riwayat ternak:', errLog.message);
+                          inserted++;
+                          if (inserted !== list.length) return;
+
+                          if (nilaiTersimpan > 0 && ternakUpdateId) {
+                            db.query(
+                              `UPDATE ternak SET total = GREATEST(0, total - ?), total_mati = IFNULL(total_mati, 0) + ? WHERE id = ?`,
+                              [nilaiTersimpan, nilaiTersimpan, ternakUpdateId],
+                              (errUpd) => {
+                                if (errUpd) console.error('[selesai] Gagal update total ternak:', errUpd.message);
+                                cbDone(null, list.length, nilaiTersimpan);
+                              }
+                            );
+                          } else {
+                            cbDone(null, list.length, 0);
+                          }
+                        }
+                      );
+                    });
+                  }
+                );
+              }
+            );
+          };
+
+          let catatTanamanCount = 0, catatTernakCount = 0, catatNilaiCount = 0;
+          catatTanaman((errP, nP) => {
+            if (errP) return res.status(500).json({ error: errP.message });
+            catatTanamanCount = nP;
             catatTernak(nilaiDipakai, (errT, nT, nilaiT) => {
               if (errT) return res.status(500).json({ error: errT.message });
               catatTernakCount = nT;
@@ -6078,15 +6117,15 @@ const handleTugasSelesaiSantri = (req, res) => {
               });
             });
           });
-        });
-      }
-    );
+        }
+      );
+    });
   });
 };
 // PATCH tandai selesai — santri upload foto opsional (canonical)
-app.patch('/api/tugas/:id/selesai', authenticateSantriToken, uploadTugas.single('foto_bukti'), handleTugasSelesaiSantri);
+app.patch('/api/tugas/:id/selesai', authenticateSantriToken, khususSantri(), uploadTugas.single('foto_bukti'), handleTugasSelesaiSantri);
 // PUT alias untuk kompatibilitas frontend lama
-app.put('/api/tugas/:id/selesai', authenticateSantriToken, uploadTugas.single('foto_bukti'), handleTugasSelesaiSantri);
+app.put('/api/tugas/:id/selesai', authenticateSantriToken, khususSantri(), uploadTugas.single('foto_bukti'), handleTugasSelesaiSantri);
 
 // PATCH status tiket oleh admin
 app.patch('/api/tugas/:id/status', authenticateAdminToken, (req, res) => {
@@ -6206,7 +6245,7 @@ app.get('/api/admin/kunjungan/ringkasan', authenticateAdminToken, async (req, re
     const now = new Date();
     const defaultBulan = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     const bulan = String(req.query.bulan || defaultBulan).trim();
-    const todayStr = now.toISOString().slice(0, 10);
+    const todayStr = toDateStr(now);
 
     const [bIniRows] = await db.promise().query(`SELECT COUNT(*) as cnt FROM kunjungan WHERE jenis = ? AND DATE_FORMAT(tanggal_kunjungan, "%Y-%m") = ? AND status != 'batal'`, [jenis, bulan]);
     const [akanDatangRows] = await db.promise().query(`SELECT COUNT(*) as cnt FROM kunjungan WHERE jenis = ? AND tanggal_kunjungan >= ? AND status IN ('baru', 'dikonfirmasi')`, [jenis, todayStr]);
@@ -6400,9 +6439,10 @@ app.delete('/api/inventaris/:id', authenticateAdminToken, async (req, res) => {
 
 app.get('/api/donasi', async (req, res) => {
   try {
-    const isAdmin =
-      typeof req.headers.authorization === 'string' &&
-      req.headers.authorization.startsWith('Bearer ');
+    const auth = String(req.headers.authorization || '');
+    const isAdmin = await new Promise((resolve) => {
+      verifyToken(auth.startsWith('Bearer ') ? auth.slice(7) : null, (payload) => resolve(payload?.kind === 'admin'));
+    });
     const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
 
     let sql = 'SELECT * FROM donasi';
@@ -6602,32 +6642,6 @@ app.post('/api/jadwal/generate-tiket', authenticateAdminToken, (req, res) => {
 
 const PORT = process.env.PORT || 5000;
 
-// Error handler JSON — ubah error Multer (ukuran/tipe file) jadi respons JSON yang jelas
-app.use((err, req, res, next) => {
-  if (err instanceof multer.MulterError) {
-    // Catat error upload lengkap di terminal agar mudah didiagnosis.
-    console.error('[Upload] MulterError:', err.code, '-', err.message);
-    const pesan = err.code === 'LIMIT_FILE_SIZE'
-      ? 'Ukuran foto maksimal 10 MB'
-      : err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE'
-        ? 'Jumlah atau nama field file tidak sesuai (maksimal 10 file).'
-        : `Gagal mengunggah file: ${err.message}`;
-    return res.status(400).json({ error: pesan });
-  }
-  if (err && err.code === 'INVALID_FILE_TYPE') {
-    console.error('[Upload] Tipe file ditolak:', err.message);
-    return res.status(400).json({ error: err.message });
-  }
-  if (err && err.message) {
-    // Error umum (bukan Multer/tipe file) — jangan pakai prefix [Upload]
-    // supaya log tidak menyesatkan.
-    console.error('[Error]', err);
-    return res.status(400).json({ error: err.message });
-  }
-  console.error('[Error handler]', err);
-  res.status(500).json({ error: 'Terjadi kesalahan server' });
-});
-
 const REQUIRED_MIGRATION_VERSION = '20260925_consolidated';
 let server;
 let shuttingDown = false;
@@ -6654,7 +6668,12 @@ async function startServer() {
     if (!migrationRows.length) {
       throw new Error(`Migrasi ${REQUIRED_MIGRATION_VERSION} belum dijalankan. Jalankan npm run db:migrate.`);
     }
-    server = app.listen(PORT, () => {
+    server = app.listen(PORT, (error) => {
+      // Express 5 meneruskan error listen (mis. port sudah dipakai) ke callback ini.
+      if (error) {
+        console.error(`❌ Server tidak dimulai: ${error.message}`);
+        process.exit(1);
+      }
       console.log(`🚀 Server Backend berjalan di http://localhost:${PORT}`);
     });
   } catch (error) {
@@ -6699,10 +6718,9 @@ if (require.main === module) {
 }
 
 
-app.get('/api/santri/jadwal-pelajaran', authenticateSantriToken, async (req, res, next) => {
+app.get('/api/santri/jadwal-pelajaran', authenticateSantriToken, khususSantri([]), async (req, res, next) => {
   try {
-    const santriId = req.santri?.id;
-    if (!santriId) return res.status(401).json({ error: 'Unauthorized' });
+    const santriId = req.user.id;
     const kelas = await runQuery(`SELECT ps.kelas_id FROM penempatan_santri ps WHERE ps.santri_id = ? ORDER BY ps.id DESC LIMIT 1`, [santriId]);
     if (!kelas.length) return res.json([]);
     const kelasId = kelas[0].kelas_id;
@@ -6766,4 +6784,31 @@ app.patch('/api/admin/layanan-usaha/:id/status', authenticateAdminToken, (req, r
     if (err) return res.status(500).json({ error: err.message });
     res.json({ message: `Status diubah ke ${status}` });
   });
+});
+
+// HARUS paling akhir: hanya menangani error dari route yang didaftarkan di atasnya.
+// Error handler JSON — ubah error Multer (ukuran/tipe file) jadi respons JSON yang jelas
+app.use((err, req, res, next) => {
+  if (err instanceof multer.MulterError) {
+    // Catat error upload lengkap di terminal agar mudah didiagnosis.
+    console.error('[Upload] MulterError:', err.code, '-', err.message);
+    const pesan = err.code === 'LIMIT_FILE_SIZE'
+      ? 'Ukuran foto maksimal 10 MB'
+      : err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE'
+        ? 'Jumlah atau nama field file tidak sesuai (maksimal 10 file).'
+        : `Gagal mengunggah file: ${err.message}`;
+    return res.status(400).json({ error: pesan });
+  }
+  if (err && err.code === 'INVALID_FILE_TYPE') {
+    console.error('[Upload] Tipe file ditolak:', err.message);
+    return res.status(400).json({ error: err.message });
+  }
+  if (err && err.message) {
+    // Error umum (bukan Multer/tipe file) — jangan pakai prefix [Upload]
+    // supaya log tidak menyesatkan.
+    console.error('[Error]', err);
+    return res.status(400).json({ error: err.message });
+  }
+  console.error('[Error handler]', err);
+  res.status(500).json({ error: 'Terjadi kesalahan server' });
 });
