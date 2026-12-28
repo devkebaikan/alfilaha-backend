@@ -89,7 +89,7 @@ Catatan: jika akun admin sudah ada, `ADMIN_PASSWORD` boleh dikosongkan
 |---|---|---|
 | `PORT` | `5000` | Port API |
 | `ALLOWED_ORIGINS` | — | Origin CORS tambahan, dipisah koma |
-| `ENABLE_TICKET_CRON` | nonaktif | Cron tiket hanya aktif jika bernilai `1` |
+| `ENABLE_TICKET_CRON` | nonaktif | Cron tiket harian (jadwal berulang) hanya aktif jika bernilai `1` atau `true` |
 | `CLOUDINARY_CLOUD_NAME` | `wmywxouj` | Cloud name (bukan rahasia) |
 | `CLOUDINARY_API_KEY` | — | Hanya untuk `scripts/migrate-images.js` |
 | `CLOUDINARY_API_SECRET` | — | Hanya untuk `scripts/migrate-images.js` |
@@ -210,7 +210,8 @@ migrations/
   002_tabel_santri.sql
   ...
   010_jadwal_kelas_kolom_aktivitas.sql
-  011_nama_migrasi_baru.sql   ← file baru
+  011_perbaikan_relasi_dan_status.sql
+  012_nama_migrasi_baru.sql   ← file baru
 ```
 
 - Nomor urut mengikuti angka terakhir + 1.

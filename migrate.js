@@ -183,7 +183,11 @@ async function applyMigration(pool, fileName, sql) {
     try {
       await pool.query(stmt);
     } catch (err) {
-      if (SAFE_ERROR_CODES.has(err.code)) {
+      if (/ADD CONSTRAINT \w+ FOREIGN KEY/i.test(stmt)) {
+        // Relasi ditolak (mis. ada data yatim). Data tidak diubah dan server
+        // tetap boleh start, tapi catat jelas agar bisa dirapikan.
+        console.warn(`[migrate] ${fileName}: PERINGATAN foreign key dilewati "${stmt.substring(0, 90)}..." (${err.message})`);
+      } else if (SAFE_ERROR_CODES.has(err.code)) {
         // Kolom/index sudah ada — lanjut (idempotent)
         console.warn(`[migrate] ${fileName}: skip "${stmt.substring(0, 60)}..." (${err.code})`);
       } else if (err.code === 'ER_NO_SUCH_TABLE' || err.code === 'ER_BAD_TABLE_ERROR') {
